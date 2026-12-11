@@ -1,0 +1,29 @@
+# vLLM-ROCm TP=2 on dual RX 9060 XT (gfx1200) where GPU1 has no PCIe atomics.
+# Stock RCCL (>=7.2.1) kernels declare hidden_hostcall_buffer (device assert -> printf),
+# which ROCr refuses without PCIe AtomicOps -> hipErrorIllegalState at first collective.
+# Fix: cadamcat's rebuilt RCCL 2.27.7 (bf3ebf5 + add_compile_definitions(NDEBUG), 1-line),
+# gfx1200 image verified hidden_hostcall_buffer=0. See dual-radeon-vllm/docs/root-cause.md.
+ARG BASE_IMAGE=rocm/vllm:rocm10.1.0_ubuntu24.04_py3.14-pytorch_2.13.0_vllm-0.29.0
+FROM ${BASE_IMAGE}
+COPY dual-radeon-vllm/deploy/rsmi_stub.c dual-radeon-vllm/deploy/sitecustomize.py stubs/rccl_extra_stub.cpp /tmp/rcclfix/
+COPY lib/librccl-nohostcall-multiarch.so /tmp/rcclfix/librccl.so.1
+RUN set -eu; \
+    SDK=$(python3 -c "import _rocm_sdk_libraries,os;print(os.path.dirname(_rocm_sdk_libraries.__file__))" 2>/dev/null || echo /opt/rocm); \
+    SD=$(dirname "$SDK"); \
+    echo "sdk=$SDK"; ls "$SDK/lib"/librccl.so* "$SD/_rocm_sdk_devel/lib"/librccl.so* 2>/dev/null || true; \
+    CLANG=""; for c in "$SD/_rocm_sdk_devel/lib/llvm/bin/clang" "$SD/_rocm_sdk_devel/llvm/bin/clang" "$SD/_rocm_sdk_devel/bin/clang" /opt/rocm/lib/llvm/bin/clang /opt/rocm/bin/clang; do [ -x "$c" ] && CLANG="$c" && break; done; \
+    [ -n "$CLANG" ] || CLANG=$(find "$SD/_rocm_sdk_devel" -maxdepth 4 -name clang -type f 2>/dev/null | head -1); echo "clang=$CLANG"; \
+    "$CLANG" -shared -fPIC -o "$SDK/lib/librsmi_stub.so.1" /tmp/rcclfix/rsmi_stub.c; \
+    "$CLANG"++ -shared -fPIC -o "$SDK/lib/librccl_dumpstub.so.1" /tmp/rcclfix/rccl_extra_stub.cpp; \
+    for d in "$SDK/lib" "$SD/_rocm_sdk_devel/lib" /opt/rocm/lib; do \
+      [ -d "$d" ] || continue; \
+      [ -e "$d/librccl.so.1" ] && cp -a "$(readlink -f "$d/librccl.so.1")" "$d/librccl.so.1.stock.bak" || true; \
+      cp /tmp/rcclfix/librccl.so.1 "$d/librccl.so.1" 2>/dev/null || true; \
+      cp "$SDK/lib/librsmi_stub.so.1" "$SDK/lib/librccl_dumpstub.so.1" "$d/" 2>/dev/null || true; \
+    done; \
+    SP=$(python3 -c "import sysconfig;print(sysconfig.get_paths()['purelib'])"); \
+    cp /tmp/rcclfix/sitecustomize.py "$SP/sitecustomize.py"; \
+    ldconfig 2>/dev/null || true; \
+    python3 -c "import torch;print('device_count',torch.cuda.device_count());[print(i,torch.cuda.get_device_properties(i)) for i in range(torch.cuda.device_count())]"
+# Prebuilt multiarch lib's RUNPATH is placeholder colons; stubs must be findable.
+ENV LD_LIBRARY_PATH=/opt/python/lib/python3.14/site-packages/_rocm_sdk_libraries/lib:/opt/python/lib/python3.14/site-packages/_rocm_sdk_devel/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
